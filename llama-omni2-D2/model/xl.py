@@ -73,20 +73,23 @@ def xl_decoder(
             attention = layer.self_attn
             q = (
                 attention.q_proj(value)
-                .view(batch, count, attention.num_heads, attention.head_dim)
+                .view(batch, count, decoder.config.num_attention_heads, attention.head_dim)
                 .transpose(1, 2)
             )
             k = (
                 attention.k_proj(value)
-                .view(batch, count, attention.num_key_value_heads, attention.head_dim)
+                .view(batch, count, decoder.config.num_key_value_heads, attention.head_dim)
                 .transpose(1, 2)
             )
             v = (
                 attention.v_proj(value)
-                .view(batch, count, attention.num_key_value_heads, attention.head_dim)
+                .view(batch, count, decoder.config.num_key_value_heads, attention.head_dim)
                 .transpose(1, 2)
             )
-            cos, sin = attention.rotary_emb(v, seq_len=rotary_length)
+            if hasattr(attention, "rotary_emb"):
+                cos, sin = attention.rotary_emb(v, seq_len=rotary_length)
+            else:
+                cos, sin = decoder.rotary_emb(v, positions)
             q, k = apply_rotary_pos_emb(q, k, cos, sin, positions)
             if old is not None:
                 k, v = (torch.cat((old[0], k), dim=-2), torch.cat((old[1], v), dim=-2))
@@ -173,6 +176,7 @@ class DynamicD2Model(LlamaOmni2D2Model):
         memory_frames,
         audio_eos_loss_weight=3.0,
         task_kind=None,
+        batch_denominators=None,
     ):
         if reset:
             self.xl_state = {
@@ -282,10 +286,14 @@ class DynamicD2Model(LlamaOmni2D2Model):
             tts_num, tts_den = (tts_num + num, tts_den + den)
             predictions.append(pred)
             targets.append(target)
-        text_loss, tts_loss = (
-            distributed_ratio(text_num, text_den),
-            distributed_ratio(tts_num, tts_den),
-        )
+        if batch_denominators is None:
+            text_loss = distributed_ratio(text_num, text_den)
+            tts_loss = distributed_ratio(tts_num, tts_den)
+        else:
+            # A variable-length cohort can have inactive ranks. Normalize once
+            # per global segment and sum gradients outside the model.
+            text_loss = text_num / max(1.0, batch_denominators[0])
+            tts_loss = tts_num / max(1.0, batch_denominators[1])
         empty = torch.empty(0, device=hidden.device, dtype=torch.long)
         tts_pred = torch.cat(predictions) if predictions else empty
         tts_target = torch.cat(targets) if targets else empty

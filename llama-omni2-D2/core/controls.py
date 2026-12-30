@@ -39,9 +39,10 @@ def install_control_tokens(tokenizer: Any, official_model: nn.Module) -> Control
 
     input_rows = official_model.get_input_embeddings()
     output_rows = official_model.get_output_embeddings()
-    if int(input_rows.num_embeddings) != THINKER_BASE_VOCAB_SIZE:
+    size = int(input_rows.num_embeddings)
+    if size not in (THINKER_BASE_VOCAB_SIZE, 151936):
         raise ValueError("released Thinker input vocabulary geometry changed")
-    if int(output_rows.out_features) != THINKER_BASE_VOCAB_SIZE:
+    if int(output_rows.out_features) != size:
         raise ValueError("released Thinker output vocabulary geometry changed")
 
     vocabulary = tokenizer.get_vocab()
@@ -50,33 +51,33 @@ def install_control_tokens(tokenizer: Any, official_model: nn.Module) -> Control
         raise ValueError("D2 control tokens are only partially installed")
     if not all(present):
         tokenizer_rows = len(tokenizer)
-        if tokenizer_rows > THINKER_BASE_VOCAB_SIZE:
+        if tokenizer_rows > size:
             raise ValueError("released tokenizer exceeds the Thinker embedding table")
-        # The released checkpoint deliberately has 152,064 model rows but its
-        # tokenizer exposes only 151,666 IDs.  Give the 398 reserved model
+        # The released checkpoints have extra rows beyond the tokenizer. The
+        # tokenizer exposes only 151,666 IDs. Give the reserved model
         # rows stable, unreachable-by-normal-tokenization names before adding
         # D2 controls.  These placeholders use the already-frozen official
         # rows; they do not allocate trainable embeddings or resize the model.
-        gap = THINKER_BASE_VOCAB_SIZE - tokenizer_rows
+        gap = size - tokenizer_rows
         if gap:
             add_tokens = getattr(tokenizer, "add_tokens", None)
             if not callable(add_tokens):
                 raise TypeError("released tokenizer cannot name reserved model rows")
             placeholders = [
                 f"{RESERVED_ROW_TOKEN_PREFIX}{token_id}|>"
-                for token_id in range(tokenizer_rows, THINKER_BASE_VOCAB_SIZE)
+                for token_id in range(tokenizer_rows, size)
             ]
             if int(add_tokens(placeholders, special_tokens=True)) != gap:
                 raise RuntimeError("tokenizer did not expose every reserved model row")
-        if len(tokenizer) != THINKER_BASE_VOCAB_SIZE:
+        if len(tokenizer) != size:
             raise RuntimeError("tokenizer/model reserved-row bridge is incomplete")
         added = tokenizer.add_special_tokens({"additional_special_tokens": list(CONTROL_TOKENS)})
         if added != len(CONTROL_TOKENS):
             raise RuntimeError("tokenizer did not append exactly three D2 controls")
 
     ids = tuple(int(tokenizer.convert_tokens_to_ids(token)) for token in CONTROL_TOKENS)
-    expected = tuple(range(THINKER_BASE_VOCAB_SIZE, THINKER_BASE_VOCAB_SIZE + 3))
-    if ids != expected or len(tokenizer) != THINKER_BASE_VOCAB_SIZE + 3:
+    expected = tuple(range(size, size + 3))
+    if ids != expected or len(tokenizer) != size + 3:
         raise ValueError(f"D2 control IDs must be contiguous appended rows {expected}, got {ids}")
     return ControlTokenIds(*ids)
 
@@ -102,10 +103,13 @@ class TrainableControlRows(nn.Module):
         initialization_token_id: int,
     ) -> None:
         super().__init__()
-        if controls.values != tuple(range(THINKER_BASE_VOCAB_SIZE, THINKER_BASE_VOCAB_SIZE + 3)):
+        self.size = int(base_embedding.weight.shape[0])
+        if self.size not in (151936, THINKER_BASE_VOCAB_SIZE) or base_head.weight.shape[0] != self.size:
+            raise ValueError("unexpected Thinker vocabulary")
+        if controls.values != tuple(range(self.size, self.size + 3)):
             raise ValueError("control IDs do not match compact row order")
         source = int(initialization_token_id)
-        if not 0 <= source < THINKER_BASE_VOCAB_SIZE:
+        if not 0 <= source < self.size:
             raise ValueError("control initialization row is outside released vocabulary")
         if base_embedding.weight.ndim != 2 or base_head.weight.ndim != 2:
             raise ValueError("released input/output weights must be matrices")
@@ -137,7 +141,7 @@ class TrainableControlRows(nn.Module):
     def embed(self, base_embedding: nn.Embedding, token_ids: torch.Tensor) -> torch.Tensor:
         if token_ids.dtype != torch.long:
             raise TypeError("Thinker token IDs must be torch.long")
-        control = token_ids >= THINKER_BASE_VOCAB_SIZE
+        control = token_ids >= self.size
         if bool((token_ids < 0).any()) or bool((token_ids > self.controls.pad).any()):
             raise ValueError("Thinker token ID is outside released+D2 vocabulary")
         safe_ids = torch.where(
@@ -146,7 +150,7 @@ class TrainableControlRows(nn.Module):
             token_ids,
         )
         base = base_embedding(safe_ids)
-        indices = (token_ids - THINKER_BASE_VOCAB_SIZE).clamp(0, 2)
+        indices = (token_ids - self.size).clamp(0, 2)
         added = self.input_rows(indices.to(self.input_rows.weight.device)).to(
             device=base.device,
             dtype=base.dtype,
