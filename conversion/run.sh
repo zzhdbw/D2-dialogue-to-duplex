@@ -19,7 +19,13 @@ prepare_source() {
 }
 train_stage() {
   local n=${GPUS:-1}
-  PYTHONSAFEPATH=1 python -P -m torch.distributed.run --standalone --nproc-per-node="$n" --module conversion.train "$1" --base "$BASE" --data "$WORK/$split" --out "$WORK/run" "${flags[@]}"
+  local args=("$1" --base "$BASE" --data "$WORK/$split" --out "$WORK/run" "${flags[@]}")
+  if [[ $n == 1 ]]; then
+    python -Pu -m conversion.train "${args[@]}"
+  else
+    PYTHONSAFEPATH=1 python -P -m torch.distributed.run --master-addr=127.0.0.1 \
+      --master-port="${MASTER_PORT:-29541}" --nproc-per-node="$n" --module conversion.train "${args[@]}"
+  fi
 }
 case "${1:-all}" in
   prepare-dialogue)
