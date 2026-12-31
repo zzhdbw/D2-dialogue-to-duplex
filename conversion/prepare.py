@@ -216,10 +216,10 @@ def main():
                     # long replies on 40 ms boundaries, keeping a single EOS.
                     blocks = []
                     samples = 30 * 16000
-                    count = (len(x) + samples - 1) // samples
-                    stride = ((len(x) // 640) // count) * 640
-                    for k in range(count):
-                        stop = (k + 1) * stride if k + 1 < count else len(x)
+                    block_count = (len(x) + samples - 1) // samples
+                    stride = ((len(x) // 640) // block_count) * 640
+                    for k in range(block_count):
+                        stop = (k + 1) * stride if k + 1 < block_count else len(x)
                         chunk = torch.from_numpy(x[k * stride : stop].copy())
                         mel = whisper.log_mel_spectrogram(chunk, n_mels=128)
                         ids = session.run(
