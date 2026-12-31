@@ -212,14 +212,27 @@ def main():
                     x = x[left // 640 * 640 : ((right + 639) // 640) * 640]
                     if len(x) < 1280:
                         break
-                    mel = whisper.log_mel_spectrogram(torch.from_numpy(x.copy()), n_mels=128)
-                    units = session.run(
-                        None,
-                        {
-                            "feats": mel[None].numpy(),
-                            "feats_length": np.array([mel.shape[-1]], np.int32),
-                        },
-                    )[0].flatten()
+                    # Stay below the tokenizer positional limit. Split only
+                    # long replies on 40 ms boundaries, keeping a single EOS.
+                    blocks = []
+                    samples = 30 * 16000
+                    count = (len(x) + samples - 1) // samples
+                    stride = ((len(x) // 640) // count) * 640
+                    for k in range(count):
+                        stop = (k + 1) * stride if k + 1 < count else len(x)
+                        chunk = torch.from_numpy(x[k * stride : stop].copy())
+                        mel = whisper.log_mel_spectrogram(chunk, n_mels=128)
+                        ids = session.run(
+                            None,
+                            {
+                                "feats": mel[None].numpy(),
+                                "feats_length": np.array([mel.shape[-1]], np.int32),
+                            },
+                        )[0].flatten()
+                        if abs(len(ids) - len(chunk) / 640) > 1:
+                            raise ValueError("invalid chunk duration")
+                        blocks.append(ids)
+                    units = np.concatenate(blocks)
                     if (
                         not len(units)
                         or units.min() < 0
